@@ -75,6 +75,20 @@ export function createConfigure(channels) {
     return createRequest(TYPE_CONFIGURE, payload);
 }
 
+// colors: RGB bytes, three per LED, starting at the LED offset
+export function createSet(channel, colors, offset = 0) {
+    const count = Math.floor(colors.length / 3);
+    const payload = new Uint8Array(5 + (count * 3));
+    payload[0] = channel;
+    payload[1] = offset & 0xff;
+    payload[2] = offset >> 8;
+    payload[3] = count & 0xff;
+    payload[4] = count >> 8;
+    payload.set(colors.subarray(0, count * 3), 5);
+
+    return createRequest(TYPE_SET, payload);
+}
+
 // a report is the number of bytes, then the bytes. The host fills them up to 15, so the first byte of a VERSION request is the version command of v1.
 export function toReports(frame) {
     const reports = [];
@@ -280,25 +294,36 @@ export class PicoClient {
         this.#decoder.reset();
         this.#isV1 = false;
 
+        const waiting = { type, acceptsV1, timer: null };
         const answer = new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.#waiting = null;
-                reject(new Error("The Pico didn't answer in time."));
-            }, this.timeout);
-
-            this.#waiting = {
-                type,
-                acceptsV1,
-                resolve: value => {
-                    clearTimeout(timer);
+            const settle = () => {
+                clearTimeout(waiting.timer);
+                if (this.#waiting === waiting)
                     this.#waiting = null;
-                    resolve(value);
-                }
+            };
+            waiting.resolve = value => {
+                settle();
+                resolve(value);
+            };
+            waiting.reject = error => {
+                settle();
+                reject(error);
             };
         });
+        this.#waiting = waiting;
 
-        for (const report of toReports(frame))
-            await this.#device.sendReport(0, report);
+        try {
+            for (const report of toReports(frame))
+                await this.#device.sendReport(0, report);
+        } catch (error) {
+            if (this.#waiting === waiting)
+                this.#waiting = null;
+            throw error;
+        }
+
+        // a SET for many LEDs takes a while to send, the time for the answer starts when it's out. It might be there already.
+        if (this.#waiting === waiting)
+            waiting.timer = setTimeout(() => waiting.reject(new Error("The Pico didn't answer in time.")), this.timeout);
 
         return answer;
     }
@@ -330,5 +355,14 @@ export class PicoClient {
     // stores the configuration, the Pico restarts after the answer
     async save() {
         await this.#requestOk(createRequest(TYPE_SAVE));
+    }
+
+    // the colors of the channel the Pico runs with, shown with the next SHOW
+    async set(channel, colors, offset = 0) {
+        await this.#requestOk(createSet(channel, colors, offset));
+    }
+
+    async show() {
+        await this.#requestOk(createRequest(TYPE_SHOW));
     }
 }

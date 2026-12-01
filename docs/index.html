@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RGB.NET PicoPi</title>
-    <meta name="description" content="Configure the channels of a Raspberry Pi Pico running the RGB.NET firmware.">
+    <meta name="description" content="Configure and test the channels of a Raspberry Pi Pico running the RGB.NET firmware.">
     <link rel="stylesheet" href="style.css">
     <script type="module" src="app.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <main>
         <header>
             <h1>RGB.NET PicoPi</h1>
-            <p>Configure the LED count and pin of every channel of a Raspberry Pi Pico running the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi">RGB.NET firmware</a>. The Pico stores the configuration and restarts with it, RGB.NET finds it again with the new channels.</p>
+            <p>Configure the LED count and pin of every channel of a Raspberry Pi Pico running the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi">RGB.NET firmware</a>. The Pico stores the configuration and restarts with it, RGB.NET finds it again with the new channels. Test patterns show if the LEDs work as configured.</p>
         </header>
 
         <section id="unsupported" class="notice error" hidden>
@@ -28,7 +28,7 @@
             This Pico runs firmware v1. Flash firmware v2 from the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi/releases">releases</a>, its configuration is taken over. Then connect it again.
         </section>
 
-        <section id="device" hidden>
+        <section id="device" class="card" hidden>
             <dl class="facts">
                 <div><dt>Firmware</dt><dd id="firmware"></dd></div>
                 <div><dt>Id</dt><dd id="id"></dd></div>
@@ -55,8 +55,50 @@
             </form>
         </section>
 
+        <section id="test" class="card" aria-labelledby="test-title" hidden>
+            <h2 id="test-title">Test the LEDs</h2>
+            <p class="hint">Shows a pattern on the channels the Pico runs with, changes above are tested once they're saved. Close RGB.NET meanwhile, it sets its own colors.</p>
+
+            <div id="test-controls">
+                <div class="controls">
+                    <label class="control">
+                        <span>Pattern</span>
+                        <select id="pattern"></select>
+                    </label>
+                    <label class="control">
+                        <span>Color</span>
+                        <input id="color" type="color" value="#ffffff">
+                    </label>
+                    <label class="control">
+                        <span>Brightness <output id="brightness-value" for="brightness"></output></span>
+                        <input id="brightness" type="range" min="0" max="100" step="1" value="25">
+                    </label>
+                    <label class="control">
+                        <span>Speed <output id="speed-value" for="speed"></output></span>
+                        <input id="speed" type="range" min="0" max="7" step="1" value="3">
+                    </label>
+                </div>
+
+                <p id="pattern-hint" class="hint"></p>
+
+                <fieldset>
+                    <legend>Channels</legend>
+                    <div id="test-channels" class="checks"></div>
+                </fieldset>
+
+                <div class="actions">
+                    <button id="test-start" type="button">Start</button>
+                    <p id="test-status" role="status" aria-live="polite"></p>
+                </div>
+
+                <p class="hint">Bright white on many LEDs draws a lot of current, keep the brightness low if the LEDs are powered through the Pico.</p>
+            </div>
+
+            <p id="test-empty" class="hint" hidden>No channel of the Pico has LEDs. Set the LED count of a channel and save it first.</p>
+        </section>
+
         <footer>
-            <p>On Linux the Pico needs the udev rule from the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi#how-to-use">readme</a>, for this page as for RGB.NET. RGB.NET can keep running while the Pico is configured.</p>
+            <p>On Linux the Pico needs the udev rule from the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi#how-to-use">readme</a>, for this page as for RGB.NET. RGB.NET can keep running while the Pico is configured, but not while it's tested.</p>
         </footer>
     </main>
 </body>

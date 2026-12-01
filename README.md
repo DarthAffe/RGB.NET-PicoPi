@@ -8,6 +8,7 @@ For precompiled binaries check https://github.com/DarthAffe/RGB.NET-PicoPi/relea
 1. Load the Pico in boot-mode (pressing the small button on startup) and copy the firmware file (RGB.NET.uf2) onto it.
 2. The Pico restarts with one channel of 255 LEDs on GPIO 8. Configure the amount of leds of each channel (set channels to 0 if unused) and if needed the used pins on the [configuration page](https://darthaffe.github.io/RGB.NET-PicoPi/).
    It needs a browser with WebHID (Chrome, Edge or Opera on a desktop computer). The Pico stores the configuration and restarts with it, RGB.NET finds it again with the new channels.
+3. The configuration page can test the channels with a color and brightness, animations, a color order check and an LED count check (first LED green, every 10th white, last red). Close RGB.NET meanwhile, it sets its own colors.
 
 Firmware v2 talks the protocol v2 of RGB.NET and needs an RGB.NET version that supports it. The configuration of firmware v1 is taken over.
 

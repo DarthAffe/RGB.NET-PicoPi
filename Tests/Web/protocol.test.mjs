@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
-    createConfigure, createRequest, FirmwareError, FrameDecoder, parseIdentity, PicoClient, toReports, validate,
-    HID_REPORT_SIZE, STATUS_OK, TYPE_IDENTIFY, TYPE_SAVE, TYPE_SHOW, TYPE_VERSION
+    crc8, createConfigure, createRequest, createSet, FirmwareError, FrameDecoder, parseIdentity, PicoClient, toReports, validate,
+    HID_REPORT_SIZE, STATUS_OK, TYPE_IDENTIFY, TYPE_SAVE, TYPE_SET, TYPE_SHOW, TYPE_VERSION
 } from '../../docs/protocol.js';
 
 //#### VECTORS ####
@@ -199,6 +199,61 @@ test('a refused configuration tells why', async () => {
     await client.open();
 
     await assert.rejects(client.configure([{ ledCount: 5, pin: 6 }, { ledCount: 2, pin: 99 }]), error => (error instanceof FirmwareError) && /bad pin/.test(error.message));
+});
+
+test('the CRC is the CRC-8 of the firmware', () => {
+    // the check value of CRC-8 with polynomial 0x07 and initial value 0
+    assert.equal(crc8(new TextEncoder().encode('123456789')), 0xf4);
+});
+
+test('a SET carries the channel, the offset, the count and the colors', () => {
+    const frame = createSet(1, Uint8Array.from([10, 20, 30, 40, 50, 60]), 0x0102);
+    const payload = [0x01, 0x02, 0x01, 0x02, 0x00, 10, 20, 30, 40, 50, 60];
+
+    assert.deepEqual(Array.from(frame), [0xa5, payload.length, 0x00, TYPE_SET, ...payload, crc8([payload.length, 0x00, TYPE_SET, ...payload])]);
+
+    // a partial color is left out
+    assert.equal(createSet(0, Uint8Array.from([1, 2, 3, 4])).length, 4 + 5 + 3 + 1);
+});
+
+test('the client sets colors and shows them', async () => {
+    const device = new TestDevice(report => reportsOf(createRequest(typeOf(report), [STATUS_OK])));
+    const client = new PicoClient(device);
+    await client.open();
+
+    await client.set(2, Uint8Array.from([1, 2, 3]));
+    await client.show();
+
+    assert.deepEqual(device.sent.map(typeOf), [TYPE_SET, TYPE_SHOW]);
+    assert.deepEqual(device.sent[0].subarray(1, 1 + 4 + 5 + 3 + 1), createSet(2, Uint8Array.from([1, 2, 3])));
+});
+
+test('a SET that takes longer to send than the timeout is answered', async () => {
+    const colors = new Uint8Array(200 * 3);
+    const reports = toReports(createSet(0, colors)).length;
+    let received = 0;
+
+    // the Pico answers once all reports arrived, every report takes a while
+    const device = new TestDevice(() => (++received === reports) ? reportsOf(createRequest(TYPE_SET, [STATUS_OK])) : []);
+    const send = device.sendReport.bind(device);
+    device.sendReport = async (id, data) => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        await send(id, data);
+    };
+
+    const client = new PicoClient(device, 50);
+    await client.open();
+
+    assert.ok(reports * 10 > 50);
+    await client.set(0, colors);
+});
+
+test('a refused SET tells why', async () => {
+    const device = new TestDevice(() => reportsOf(createRequest(TYPE_SET, [0x05])));
+    const client = new PicoClient(device);
+    await client.open();
+
+    await assert.rejects(client.set(0, new Uint8Array(3)), /out of range/);
 });
 
 test('a Pico that doesn\'t answer times out', async () => {
