@@ -1,311 +1,204 @@
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "hardware/flash.h"
 #include "hardware/pio.h"
-#include "hardware/clocks.h"
+#include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "ws2812.pio.h"
-#include "bsp/board.h"
 #include "tusb.h"
 
+#include "configuration.h"
+#include "rgbnet_protocol.h"
+#include "usb_descriptors.h"
+
 // This code allows to use the Rasperry Pi PICO as PicoPiDevice.
+// It talks protocol v2 (rgbnet_protocol.h) over HID and over the bulk interface, the channels are configured through it.
+// The defaults of a fresh Pico are in configuration.c.
 
-#define VERSION 1
+#define FIRMWARE_VERSION 0x0200
 
-//#### CONFIGURATION ####
+#define CHANNELS CONFIGURATION_CHANNELS
+#define MAX_LEDS CONFIGURATION_MAX_LEDS
 
-// The default amount of LED of each channel. This can be configured afterwards through USB.
-// Setting a channel to 0 LEDs will disable it.
-#define DEFAULT_LED_COUNT_CHANNEL_1 255
-#define DEFAULT_LED_COUNT_CHANNEL_2 255
-#define DEFAULT_LED_COUNT_CHANNEL_3 255
-#define DEFAULT_LED_COUNT_CHANNEL_4 255
-#define DEFAULT_LED_COUNT_CHANNEL_5 255
-#define DEFAULT_LED_COUNT_CHANNEL_6 255
-#define DEFAULT_LED_COUNT_CHANNEL_7 255
-#define DEFAULT_LED_COUNT_CHANNEL_8 255
+// the last sector, nothing of the firmware is there
+#define CONFIG_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
+#define V1_CONFIG_OFFSET (256 * 1024)
 
-#define PIN_CHANNEL_1 8
-#define PIN_CHANNEL_2 9
-#define PIN_CHANNEL_3 10
-#define PIN_CHANNEL_4 11
-#define PIN_CHANNEL_5 12
-#define PIN_CHANNEL_6 13
-#define PIN_CHANNEL_7 14
-#define PIN_CHANNEL_8 15
+// longer than putting out all channels with all LEDs (about 0.5 s)
+#define WATCHDOG_TIMEOUT_MS 1000
 
-//#######################
+// the strips take the colors when the line stays low that long
+#define LATCH_US 300
 
-#define CHANNELS 8 // Change this only if you add or remove channels in the implementation-part. To disable channels set them to 0 LED.
-#define MAX_CHANNEL_SIZE 255
+#define REPORT_SIZE CFG_TUD_HID_EP_BUFSIZE
 
-#define BUFFER_SIZE (MAX_CHANNEL_SIZE * 3)
-#define TRANSFER_BUFFER_SIZE ((BUFFER_SIZE + 3) * CHANNELS)
+// answers wait here until the host took the report before, a host that's further ahead loses them and times out
+#define ANSWER_QUEUE_SIZE 32
 
-#define OFFSET_MULTIPLIER 60
+// how long the answer of SAVE gets to reach the host before the Pico restarts
+#define SAVE_ANSWER_TIME_US 50000
 
-#define FLASH_CONFIG_OFFSET (256 * 1024)
-#define CONFIG_MAGIC_NUMBER_LENGTH 8
+static const PIO CHANNEL_PIO[CHANNELS] = {pio0, pio0, pio0, pio0, pio1, pio1, pio1, pio1};
+static const uint CHANNEL_SM[CHANNELS] = {0, 1, 2, 3, 0, 1, 2, 3};
 
-const PIO CHANNEL_PIO[CHANNELS] = {pio0, pio0, pio0, pio0, pio1, pio1, pio1, pio1};
-const uint CHANNEL_SM[CHANNELS] = {0, 1, 2, 3, 0, 1, 2, 3};
+static configuration _config;  // the one the Pico runs with
+static configuration _pending; // set by CONFIGURE, stored by SAVE
 
-uint8_t pins[CHANNELS] = {PIN_CHANNEL_1, PIN_CHANNEL_2, PIN_CHANNEL_3, PIN_CHANNEL_4, PIN_CHANNEL_5, PIN_CHANNEL_6, PIN_CHANNEL_7, PIN_CHANNEL_8};
-uint8_t led_counts[CHANNELS] = {DEFAULT_LED_COUNT_CHANNEL_1, DEFAULT_LED_COUNT_CHANNEL_2, DEFAULT_LED_COUNT_CHANNEL_3, DEFAULT_LED_COUNT_CHANNEL_4, DEFAULT_LED_COUNT_CHANNEL_5, DEFAULT_LED_COUNT_CHANNEL_6, DEFAULT_LED_COUNT_CHANNEL_7, DEFAULT_LED_COUNT_CHANNEL_8};
+// SET writes into _leds, the frame shown is copied to _output so the next one can arrive meanwhile
+static uint8_t _leds[CHANNELS][MAX_LEDS * 3];
+static uint8_t _output[CHANNELS][MAX_LEDS * 3];
 
-uint8_t buffer_channel_1[BUFFER_SIZE];
-uint8_t buffer_channel_2[BUFFER_SIZE];
-uint8_t buffer_channel_3[BUFFER_SIZE];
-uint8_t buffer_channel_4[BUFFER_SIZE];
-uint8_t buffer_channel_5[BUFFER_SIZE];
-uint8_t buffer_channel_6[BUFFER_SIZE];
-uint8_t buffer_channel_7[BUFFER_SIZE];
-uint8_t buffer_channel_8[BUFFER_SIZE];
+static rgbnet_channel _channels[CHANNELS];
+static uint8_t _id[8];
 
-uint8_t *buffers[] = {(uint8_t *)buffer_channel_1, (uint8_t *)buffer_channel_2, (uint8_t *)buffer_channel_3, (uint8_t *)buffer_channel_4, (uint8_t *)buffer_channel_5, (uint8_t *)buffer_channel_6, (uint8_t *)buffer_channel_7, (uint8_t *)buffer_channel_8};
-uint8_t send_buffer[CFG_TUD_ENDPOINT0_SIZE];
-uint8_t read_buffer[CFG_TUD_ENDPOINT0_SIZE];
-uint8_t transfer_buffer[TRANSFER_BUFFER_SIZE];
-uint32_t transfer_buffer_count = 0;
-uint32_t transfer_length = 0;
+static rgbnet_board _hid_board;
+static rgbnet_board _bulk_board;
+static rgbnet_parser _hid_parser;
+static rgbnet_parser _bulk_parser;
 
-const uint8_t config_magic_number[CONFIG_MAGIC_NUMBER_LENGTH] = {0x52, 0x47, 0x42, 0x2E, 0x4E, 0x45, 0x54, VERSION};
-const uint8_t *config = (const uint8_t *)(XIP_BASE + FLASH_CONFIG_OFFSET);
+static uint8_t _answers[ANSWER_QUEUE_SIZE][REPORT_SIZE];
+static uint8_t _answer_first = 0;
+static uint8_t _answer_count = 0;
 
-static inline void put_pixel(PIO pio, int sm, uint32_t pixel_grb)
+static uint8_t _bulk_input[CFG_TUD_VENDOR_EPSIZE];
+static uint32_t _bulk_length = 0;
+static uint32_t _bulk_position = 0;
+
+static bool _save_requested = false;
+
+//#### OUTPUT ####
+
+static void init_channels(void)
 {
-    pio_sm_put_blocking(pio, sm, pixel_grb << 8u);
+    int offsets[2] = {-1, -1};
+    for (int i = 0; i < CHANNELS; i++)
+    {
+        if (_config.led_counts[i] == 0) continue;
+
+        PIO pio = CHANNEL_PIO[i];
+        uint index = pio_get_index(pio);
+
+        // the program is loaded once per PIO, all its state machines run it
+        if (offsets[index] < 0)
+            offsets[index] = (int)pio_add_program(pio, &ws2812_program);
+
+        ws2812_program_init(pio, CHANNEL_SM[i], (uint)offsets[index], _config.pins[i], 800000, false);
+    }
 }
 
-static inline uint32_t urgb_u32(uint8_t r, uint8_t g, uint8_t b)
-{
-    return ((uint32_t)(r) << 8) | ((uint32_t)(g) << 16) | ((uint32_t)(b));
-}
-
-void init_channel(int channel)
+static void output_channel(int channel)
 {
     PIO pio = CHANNEL_PIO[channel];
     uint sm = CHANNEL_SM[channel];
-    uint8_t pin = pins[channel];
-
-    uint offset = pio_add_program(pio, &ws2812_program);
-    ws2812_program_init(pio, sm, offset, pin, 800000, false);
-}
-
-void update_channel(int channel)
-{
-    PIO pio = CHANNEL_PIO[channel];
-    uint sm = CHANNEL_SM[channel];
-    uint8_t *data = buffers[channel];
-    int count = led_counts[channel];
+    const uint8_t *colors = _output[channel];
+    int count = _config.led_counts[channel];
 
     for (int i = 0; i < count; i++)
     {
-        int offset = i * 3;
-        uint8_t r = data[offset];
-        uint8_t g = data[offset + 1];
-        uint8_t b = data[offset + 2];
-        uint32_t pixel = urgb_u32(r, g, b);
-        put_pixel(pio, sm, pixel);
+        const uint8_t *color = colors + (i * 3);
+        uint32_t grb = ((uint32_t)color[1] << 24) | ((uint32_t)color[0] << 16) | ((uint32_t)color[2] << 8);
+        pio_sm_put_blocking(pio, sm, grb);
     }
 }
 
-void stage_channel_update(uint8_t channel, uint8_t const *buffer, uint16_t length)
+static void wait_for_latch(void)
 {
-    uint8_t *data = buffers[channel];
-    bool update = buffer[0] > 0;
-    int offset = buffer[1] * OFFSET_MULTIPLIER;
-    int dataLength = length - 2;
-    int bufferSize = led_counts[channel] * 3;
-    if ((offset + dataLength) > bufferSize)
+    for (int i = 0; i < CHANNELS; i++)
+        if (_config.led_counts[i] > 0)
+            while (!pio_sm_is_tx_fifo_empty(CHANNEL_PIO[i], CHANNEL_SM[i]))
+                tight_loop_contents();
+
+    // the last color is still shifted out when the FIFO is empty
+    sleep_us(LATCH_US);
+}
+
+// puts out a frame whenever core 0 hands one over and tells it when it's done
+static void loop_core1(void)
+{
+    multicore_fifo_push_blocking(0);
+    while (true)
     {
-        dataLength = bufferSize - offset;
-        if (dataLength <= 0)
-        {
-            return;
-        }
+        multicore_fifo_pop_blocking();
+
+        for (int i = 0; i < CHANNELS; i++)
+            if (_config.led_counts[i] > 0)
+                output_channel(i);
+
+        wait_for_latch();
+        multicore_fifo_push_blocking(0);
     }
+}
+
+//#### BOARD ####
+
+static uint8_t show(void *context)
+{
+    (void)context;
+
+    // the frame before is still put out
     multicore_fifo_pop_blocking();
-    __builtin_memcpy(data + offset, buffer + 2, dataLength);
-    if (update)
-    {
-        multicore_fifo_push_blocking(channel);
-    }
-    else
-    {
-        multicore_fifo_push_blocking(0xFF);
-    }
-}
-
-void stage_channel_update_bulk(uint8_t channel, uint8_t const *buffer, uint16_t length)
-{
-    uint8_t *data = buffers[channel];
-
-    multicore_fifo_pop_blocking();
-    __builtin_memcpy(data, buffer, length);
-    multicore_fifo_push_blocking(channel);
-}
-
-void send_info(uint8_t info)
-{
-    __builtin_memset(send_buffer, 0, sizeof(send_buffer));
-    send_buffer[0] = info;
-    tud_hid_report(0, send_buffer, 64);
-}
-
-void send_info_n(uint8_t const *data, uint16_t length)
-{
-    __builtin_memset(send_buffer, 0, sizeof(send_buffer));
-    for (uint16_t i = 0; i < length; i++)
-    {
-        send_buffer[i] = data[i];
-    }
-    tud_hid_report(0, send_buffer, 64);
-}
-
-void write_configuration(uint8_t const *ledCounts, uint8_t const *pins, uint16_t length)
-{
-    if (length < CHANNELS)
-    {
-        return;
-    }
-
-    uint8_t config_buffer[FLASH_PAGE_SIZE];
-    __builtin_memset(config_buffer, 0, FLASH_PAGE_SIZE);
-    __builtin_memcpy(config_buffer, config_magic_number, CONFIG_MAGIC_NUMBER_LENGTH);
+    watchdog_update();
 
     for (int i = 0; i < CHANNELS; i++)
-    {
-        uint8_t ledCount = ledCounts[i];
-        if (ledCount > MAX_CHANNEL_SIZE)
-        {
-            ledCount = MAX_CHANNEL_SIZE;
-        }
-        config_buffer[CONFIG_MAGIC_NUMBER_LENGTH + i] = ledCount;
-        config_buffer[CONFIG_MAGIC_NUMBER_LENGTH + CHANNELS + i] = pins[i];
-    }
+        memcpy(_output[i], _leds[i], (size_t)_config.led_counts[i] * 3);
 
-    flash_range_erase(FLASH_CONFIG_OFFSET, FLASH_SECTOR_SIZE);
-    flash_range_program(FLASH_CONFIG_OFFSET, config_buffer, FLASH_PAGE_SIZE);
-
-    watchdog_reboot(0, SRAM_END, 100);
+    multicore_fifo_push_blocking(0);
+    return RGBNET_STATUS_OK;
 }
 
-void load_configuration()
+static bool is_valid_pin(void *context, uint8_t pin)
 {
-    for (int i = 0; i < CONFIG_MAGIC_NUMBER_LENGTH; i++)
-    {
-        if (config[i] != config_magic_number[i])
-        {
-            write_configuration(led_counts, pins, CHANNELS);
-            break;
-        }
-    }
-
-    for (int i = 0; i < CHANNELS; i++)
-    {
-        led_counts[i] = config[CONFIG_MAGIC_NUMBER_LENGTH + i];
-        pins[i] = config[CONFIG_MAGIC_NUMBER_LENGTH + CHANNELS + i];
-    }
+    (void)context;
+    return configuration_is_valid_pin(pin);
 }
 
-void process_command(uint8_t command, uint8_t const *data, uint16_t length)
+// the protocol checked the counts and pins already
+static uint8_t configure(void *context, const uint16_t *led_counts, const uint8_t *pins)
 {
-    int request = command & 0x0F;
-    int channel = (command >> 4) & 0x0F;
+    (void)context;
 
-    if (channel == 0) // Device-commands
-    {
-        if (request == 0x01)
-        {
-            send_info(CHANNELS);
-        }
-        else if (request == 0x0A)
-        {
-            for (int i = 0; i < CHANNELS; i++)
-            {
-                led_counts[i] = data[i];
-            }
-            
-            write_configuration(data, pins, length);
-        }
-        else if (request == 0x0B)
-        {
-            for (int i = 0; i < CHANNELS; i++)
-            {
-                pins[i] = data[i];
-            }
+    memcpy(_pending.led_counts, led_counts, sizeof(_pending.led_counts));
+    memcpy(_pending.pins, pins, sizeof(_pending.pins));
+    return RGBNET_STATUS_OK;
+}
 
-            write_configuration(led_counts, data, length);
-        }
-        else if (request == 0x0E)
-        {
-            uint8_t id[8];
-            flash_get_unique_id(id);
-            send_info_n(id, sizeof(id));
-        }
-        else if (request == 0x0F)
-        {
-            send_info(VERSION);
-        }
-    }
-    else if (channel <= CHANNELS)
+// the answer isn't sent yet, the main loop saves after it is
+static void save(void *context)
+{
+    (void)context;
+    _save_requested = true;
+}
+
+//#### HID ####
+
+static void send_answers(void)
+{
+    while ((_answer_count > 0) && tud_hid_ready())
     {
-        channel--;
-        if (request == 0x01)
-        {
-            stage_channel_update(channel, data, length);
-        }
-        else if (request == 0x02)
-        {
-            stage_channel_update_bulk(channel, data, length);
-        }
-        else if (request == 0x0A)
-        {
-            send_info(led_counts[channel]);
-        }
-        else if (request == 0x0B)
-        {
-            send_info(pins[channel]);
-        }
+        if (!tud_hid_report(0, _answers[_answer_first], REPORT_SIZE)) break;
+
+        _answer_first = (uint8_t)((_answer_first + 1) % ANSWER_QUEUE_SIZE);
+        _answer_count--;
     }
 }
 
-void process_transfer_buffer()
+static void write_hid(void *context, const uint8_t *data, uint16_t length)
 {
-    uint32_t offset = 0;
-    while (offset < transfer_buffer_count)
-    {
-        uint8_t command = transfer_buffer[offset++];
-        uint8_t payload_length = ((uint16_t)transfer_buffer[offset++] << 8) | transfer_buffer[offset++];
-        process_command(command, transfer_buffer + offset, payload_length);
-        offset += payload_length;
-    }
+    (void)context;
 
-    transfer_buffer_count = 0;
-    transfer_length = 0;
-}
+    if (_answer_count == ANSWER_QUEUE_SIZE) return;
 
-void reset()
-{
-    for (int i = 0; i < CHANNELS; i++)
-    {
-        if (led_counts[i] > 0)
-        {
-            uint8_t *data = buffers[i];
+    uint8_t *report = _answers[(_answer_first + _answer_count) % ANSWER_QUEUE_SIZE];
+    if (rgbnet_to_report(data, length, report, REPORT_SIZE) == 0) return;
 
-            multicore_fifo_pop_blocking();
-            __builtin_memset(data, 0, BUFFER_SIZE);
-            multicore_fifo_push_blocking(i);
-        }
-    }
+    _answer_count++;
+    send_answers();
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer, uint16_t reqlen)
 {
+    (void)itf;
     (void)report_id;
     (void)report_type;
     (void)buffer;
@@ -316,95 +209,157 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
 
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize)
 {
+    (void)itf;
+    (void)report_id;
     (void)report_type;
 
-    process_command(buffer[0], buffer + 1, bufsize - 1);
+    rgbnet_feed_report(&_hid_parser, buffer, bufsize);
 }
 
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len)
+{
+    (void)instance;
+    (void)report;
+    (void)len;
+
+    send_answers();
+}
+
+//#### BULK ####
+
+// there's always room for the answer, the input waits while there isn't
+static void write_bulk(void *context, const uint8_t *data, uint16_t length)
+{
+    (void)context;
+
+    tud_vendor_write(data, length);
+    tud_vendor_write_flush();
+}
+
+static void bulk_task(void)
+{
+    while (true)
+    {
+        if (_bulk_position == _bulk_length)
+        {
+            if (tud_vendor_available() == 0) return;
+
+            _bulk_length = tud_vendor_read(_bulk_input, sizeof(_bulk_input));
+            _bulk_position = 0;
+            if (_bulk_length == 0) return;
+        }
+
+        // every byte can complete a request, its answer has to fit
+        if (tud_vendor_write_available() < RGBNET_MAX_RESPONSE_SIZE) return;
+
+        rgbnet_feed(&_bulk_parser, _bulk_input[_bulk_position++]);
+    }
+}
+
+//#### USB ####
+
+// a new host starts over with all LEDs off
 void tud_umount_cb(void)
 {
-    reset();
+    rgbnet_init(&_hid_parser, &_hid_board);
+    rgbnet_init(&_bulk_parser, &_bulk_board);
+    _answer_count = 0;
+    _bulk_length = 0;
+    _bulk_position = 0;
+
+    memset(_leds, 0, sizeof(_leds));
+    show(NULL);
 }
 
-void tud_vendor_task(void)
+//#### CONFIGURATION ####
+
+// nothing may run from flash meanwhile: core 1 is stopped or not started, and the interrupts are off
+static void write_configuration(const configuration *config)
 {
-#if CFG_TUD_VENDOR > 0
-    if (tud_vendor_available())
-    {
-        uint8_t *readBuffer = read_buffer;
-        uint32_t count = tud_vendor_read(read_buffer, sizeof(read_buffer));
-        while (count > 0)
-        {
-            if (transfer_length == 0)
-            {
-                if (count < 2)
-                {
-                    count = 0;
-                }
-                else
-                {
-                    transfer_length = ((uint16_t)readBuffer[0] << 8) | readBuffer[1];
-                    readBuffer += 2;
-                    count -= 2;
-                }
-            }
-            else
-            {
-                uint32_t missingData = transfer_length - transfer_buffer_count;
-                uint32_t copyAmount = missingData > count ? count : missingData;
+    uint8_t page[FLASH_PAGE_SIZE];
+    configuration_write(config, page);
 
-                __builtin_memcpy(transfer_buffer + transfer_buffer_count, readBuffer, copyAmount);
-
-                transfer_buffer_count += copyAmount;
-                missingData -= copyAmount;
-
-                if (missingData == 0)
-                {
-                    process_transfer_buffer();
-                }
-
-                readBuffer += copyAmount;
-                count -= copyAmount;
-            }
-        }
-    }
-#endif
+    uint32_t interrupts = save_and_disable_interrupts();
+    flash_range_erase(CONFIG_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(CONFIG_OFFSET, page, FLASH_PAGE_SIZE);
+    restore_interrupts(interrupts);
 }
 
-void loop_core1()
+static void load_configuration(void)
 {
-    multicore_fifo_push_blocking(0);
-    while (1)
-    {
-        uint32_t channel = multicore_fifo_pop_blocking();
-        if (channel < CHANNELS)
-        {
-            update_channel(channel);
-        }
-        multicore_fifo_push_blocking(channel);
-    }
+    const uint8_t *page = (const uint8_t *)(XIP_BASE + CONFIG_OFFSET);
+    const uint8_t *v1_page = (const uint8_t *)(XIP_BASE + V1_CONFIG_OFFSET);
+
+    // the configuration of v1 is moved once, its place isn't reserved
+    if (configuration_load(&_config, page, v1_page) == CONFIGURATION_MIGRATED)
+        write_configuration(&_config);
+
+    _pending = _config;
 }
 
-void loop()
+// the answer goes out first, then the Pico restarts with the new configuration and the host finds it again
+static void save_and_restart(void)
+{
+    absolute_time_t until = make_timeout_time_us(SAVE_ANSWER_TIME_US);
+    while (!time_reached(until))
+    {
+        watchdog_update();
+        tud_task();
+        send_answers();
+    }
+
+    // core 1 runs from flash, it's stopped for good since the Pico restarts anyway
+    multicore_reset_core1();
+    write_configuration(&_pending);
+
+    watchdog_reboot(0, 0, 0);
+    while (true)
+        tight_loop_contents();
+}
+
+//#### MAIN ####
+
+static void init_boards(void)
+{
+    for (int i = 0; i < CHANNELS; i++)
+        _channels[i] = (rgbnet_channel){_leds[i], _config.led_counts[i], _config.pins[i]};
+
+    _hid_board = (rgbnet_board){_channels, CHANNELS, MAX_LEDS, FIRMWARE_VERSION, _id, sizeof(_id), NULL, write_hid, show, is_valid_pin, configure, save};
+    _bulk_board = _hid_board;
+    _bulk_board.write = write_bulk;
+
+    // the configuration is valid, so are the boards
+    rgbnet_init(&_hid_parser, &_hid_board);
+    rgbnet_init(&_bulk_parser, &_bulk_board);
+}
+
+static void loop(void)
 {
     watchdog_update();
     tud_task();
-    tud_vendor_task();
+    send_answers();
+    bulk_task();
+
+    if (_save_requested)
+        save_and_restart();
 }
 
-void setup()
+static void setup(void)
 {
+    // core 1 doesn't run yet, so the flash can be read
+    uint32_t interrupts = save_and_disable_interrupts();
+    flash_get_unique_id(_id);
+    restore_interrupts(interrupts);
+    usb_set_serial_number(_id, sizeof(_id));
+
     load_configuration();
 
-    watchdog_enable(500, 1);
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, 1);
 
-    for (int i = 0; i < CHANNELS; i++)
-    {
-        if (led_counts[i] > 0)
-        {
-            init_channel(i);
-        }
-    }
+    init_channels();
+    init_boards();
+
+    multicore_launch_core1(loop_core1);
 
     tusb_init();
 }
@@ -413,57 +368,25 @@ int main(void)
 {
     setup();
 
-    multicore_launch_core1(loop_core1);
-
-    while (1)
-    {
+    while (true)
         loop();
-    }
 
     return 0;
 }
 
 // Configuration Validation
-#if DEFAULT_LED_COUNT_CHANNEL_1 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 1
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_2 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 2
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_3 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 3
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_4 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 4
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_5 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 5
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_6 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 6
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_7 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 7
-#endif
-
-#if DEFAULT_LED_COUNT_CHANNEL_8 > MAX_CHANNEL_SIZE
-#error There are more than MAX_CHANNEL_SIZE LEDs in channel 8
-#endif
-
-#if CHANNELS != 8
-#error Channel-count can not be changed without adapting the code for it!
-#endif
-
-#if MAX_CHANNEL_SIZE != 255
-#error Max channel size can not be changed without adapting the code for it!
-#endif
-
 #if CFG_TUD_HID < 1
 #error At least one HID-endpoint is required!
+#endif
+
+#if CFG_TUD_VENDOR < 1
+#error The bulk-endpoint is required!
+#endif
+
+#if REPORT_SIZE != (RGBNET_HID_CHUNK_SIZE + 1)
+#error The HID reports have to fit the chunks of the protocol!
+#endif
+
+#if FLASH_PAGE_SIZE != CONFIGURATION_PAGE_SIZE
+#error The configuration has to be written as one flash page!
 #endif

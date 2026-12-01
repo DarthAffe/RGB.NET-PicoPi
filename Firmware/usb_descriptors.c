@@ -24,7 +24,7 @@
  */
 
 #include "tusb.h"
-#include "hardware/flash.h"
+#include "usb_descriptors.h"
 
 //--------------------------------------------------------------------+
 // Device Descriptors
@@ -96,7 +96,7 @@ enum
 uint8_t const desc_configuration[] =
     {
         // Config number, interface count, string index, total length, attribute, power in mA
-        TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 250),
+        TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0, 250),
         TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), EPNUM_HID, 0x80 | EPNUM_HID, CFG_TUD_HID_EP_BUFSIZE, 1),
 #if CFG_TUD_VENDOR > 0
         TUD_VENDOR_DESCRIPTOR(ITF_NUM_DATA, 1, USBD_DATA_EP_OUT, USBD_DATA_EP_IN, 64),
@@ -116,14 +116,32 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 // String Descriptors
 //--------------------------------------------------------------------+
 
+// the unique id of the flash as hex, set once at boot
+static char _serial[(2 * 8) + 1] = "0000000000000000";
+
 // array of pointer to string descriptors
 char const *string_desc_arr[] =
     {
         (const char[]){0x09, 0x04},   // 0: is supported language is English (0x0409)
         "RGB.NET",                    // 1: Manufacturer
         "RGB.NET WS2812B controller", // 2: Product
-        "0000000000000000",           // 3: Serials, replaced with chip ID
+        _serial,                      // 3: Serials, the chip ID
 };
+
+void usb_set_serial_number(const uint8_t *id, uint8_t length)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+
+    if (length > 8)
+        length = 8;
+
+    for (uint8_t i = 0; i < length; i++)
+    {
+        _serial[2 * i] = HEX[id[i] >> 4];
+        _serial[(2 * i) + 1] = HEX[id[i] & 0x0F];
+    }
+    _serial[2 * length] = '\0';
+}
 
 static uint16_t _desc_str[32];
 
@@ -134,15 +152,6 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
     (void)langid;
 
     uint8_t chr_count;
-
-    if (index == 3)
-    {
-        char serial[17];
-        uint8_t id[8];
-        flash_get_unique_id(id);
-        sprintf(serial, "%02X%02X%02X%02X%02X%02X%02X%02X", id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]);
-        string_desc_arr[3] = serial;
-    }
 
     if (index == 0)
     {

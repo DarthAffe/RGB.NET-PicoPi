@@ -1,0 +1,82 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [ published ]
+
+env:
+  # the branch of RGB.NET the protocol files come from
+  RGBNET_REF: v4
+
+jobs:
+  # the protocol files are a copy of the ones next to the Arduino sketch in RGB.NET, they have to stay the same
+  protocol:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Checkout RGB.NET
+      uses: actions/checkout@v7
+      with:
+        repository: DarthAffe/RGB.NET
+        ref: ${{ env.RGBNET_REF }}
+        path: RGB.NET
+        sparse-checkout: RGB.NET.Devices.WS281X/Sketches/RGB.NET_Arduino
+    - name: Compare
+      run: |
+        for file in rgbnet_protocol.h rgbnet_protocol.c; do
+          diff -u "RGB.NET/RGB.NET.Devices.WS281X/Sketches/RGB.NET_Arduino/$file" "Firmware/$file"
+        done
+
+  # the parts of the firmware that don't need the pico-sdk, built for the host under AddressSanitizer and UndefinedBehaviorSanitizer
+  tests:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Build
+      run: |
+        cmake -S Tests -B build/tests -DCMAKE_BUILD_TYPE=Debug
+        cmake --build build/tests
+    - name: Test
+      run: ctest --test-dir build/tests --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Checkout the pico-sdk
+      uses: actions/checkout@v7
+      with:
+        repository: raspberrypi/pico-sdk
+        ref: '2.3.1'
+        path: pico-sdk
+    - name: Checkout TinyUSB
+      run: git -C pico-sdk submodule update --init lib/tinyusb
+    - name: Install the toolchain
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib libusb-1.0-0-dev
+    # picotool, which makes the UF2, is fetched and built by the pico-sdk
+    - name: Build
+      env:
+        PICO_SDK_PATH: ${{ github.workspace }}/pico-sdk
+      run: |
+        cmake -S Firmware -B build/firmware -DCMAKE_BUILD_TYPE=Release
+        cmake --build build/firmware
+    - name: Upload the firmware
+      uses: actions/upload-artifact@v7
+      with:
+        name: RGB.NET-PicoPi
+        path: build/firmware/RGB.NET.uf2
+        if-no-files-found: error
+    - name: Attach the firmware to the release
+      if: ${{ github.event_name == 'release' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release upload "${{ github.event.release.tag_name }}" build/firmware/RGB.NET.uf2 --clobber --repo "${{ github.repository }}"
