@@ -12,10 +12,11 @@ For precompiled binaries check https://github.com/DarthAffe/RGB.NET-PicoPi/relea
 Firmware v2 talks the protocol v2 of RGB.NET and needs an RGB.NET version that supports it. The configuration of firmware v1 is taken over.  
 The Config-tool in this repository only works with firmware v1.
 
-A channel can have up to 2048 LEDs, the pins are GPIO 0 to 29 and every pin can only be used by one channel.
+A channel can have up to 2048 LEDs, the pins are GPIO 0 to 29 and every pin can only be used by one channel.  
+All channels change at the same time. The LEDs are off while the PC sleeps.
 
-The HID-endpoint is usable with default drivers on windows, if you want to use the Bulk-endpoint (better performance for higher amounts of leds) you need to install the libusb driver for it using Zadig (https://zadig.akeo.ie/).
-libusb-win32 works best for me, but the others should work too.
+The Pico has a HID-endpoint and a Bulk-endpoint (better performance for higher amounts of leds). Both work without installing a driver, on windows the Bulk-endpoint uses WinUSB.  
+If you installed a driver for the Bulk-endpoint with Zadig for firmware v1, uninstall it in the device manager ("Delete the driver software for this device") and replug the Pico.
 
 If you're using linux you'll likely need to run applications using this device as root. This can be prevented by changing the read/write permissions of the PicoPi-Device by adding a new udev-rule (for example `85-rgbnet.rules`) in your udev rules directory (most likely something like `/etc/udev/rules.d` containing this single line:   
 `SUBSYSTEMS=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="2812", MODE="666"`

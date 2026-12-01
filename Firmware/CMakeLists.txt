@@ -39,6 +39,6 @@ pico_set_program_version(RGB.NET "2.0")
 pico_enable_stdio_uart(RGB.NET 0)
 pico_enable_stdio_usb(RGB.NET 0)
 
-target_link_libraries(RGB.NET PRIVATE pico_stdlib hardware_pio pico_multicore tinyusb_device hardware_flash)
+target_link_libraries(RGB.NET PRIVATE pico_stdlib hardware_pio hardware_dma tinyusb_device hardware_flash)
 
 pico_add_extra_outputs(RGB.NET)

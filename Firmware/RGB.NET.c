@@ -1,6 +1,6 @@
 #include <string.h>
 #include "pico/stdlib.h"
-#include "pico/multicore.h"
+#include "hardware/dma.h"
 #include "hardware/flash.h"
 #include "hardware/pio.h"
 #include "hardware/sync.h"
@@ -25,8 +25,13 @@
 #define CONFIG_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
 #define V1_CONFIG_OFFSET (256 * 1024)
 
-// longer than putting out all channels with all LEDs (about 0.5 s)
+// longer than erasing a flash sector (up to 0.4 s)
 #define WATCHDOG_TIMEOUT_MS 1000
+
+#define BIT_RATE 800000
+
+// every LED takes 24 bits, the PIO puts them out without a gap
+#define LED_TIME_US ((24 * 1000000) / BIT_RATE)
 
 // the strips take the colors when the line stays low that long
 #define LATCH_US 300
@@ -45,9 +50,16 @@ static const uint CHANNEL_SM[CHANNELS] = {0, 1, 2, 3, 0, 1, 2, 3};
 static configuration _config;  // the one the Pico runs with
 static configuration _pending; // set by CONFIGURE, stored by SAVE
 
-// SET writes into _leds, the frame shown is copied to _output so the next one can arrive meanwhile
+// SET writes into _leds. A frame is converted into one of _frames and sent by DMA, the next one is converted into the other one meanwhile.
+// With 2048 LEDs per channel they take 176 KB of the 264 KB of RAM.
 static uint8_t _leds[CHANNELS][MAX_LEDS * 3];
-static uint8_t _output[CHANNELS][MAX_LEDS * 3];
+static uint32_t _frames[2][CHANNELS][MAX_LEDS];
+static int _front = 0;
+
+static int _dma[CHANNELS];
+static uint32_t _dma_mask = 0;
+static uint16_t _longest = 0;
+static absolute_time_t _latched_at;
 
 static rgbnet_channel _channels[CHANNELS];
 static uint8_t _id[8];
@@ -69,81 +81,98 @@ static bool _save_requested = false;
 
 //#### OUTPUT ####
 
+// every channel has its state machine and a DMA channel that feeds it
 static void init_channels(void)
 {
     int offsets[2] = {-1, -1};
     for (int i = 0; i < CHANNELS; i++)
     {
-        if (_config.led_counts[i] == 0) continue;
+        uint16_t count = _config.led_counts[i];
+        if (count == 0) continue;
 
         PIO pio = CHANNEL_PIO[i];
+        uint sm = CHANNEL_SM[i];
         uint index = pio_get_index(pio);
 
         // the program is loaded once per PIO, all its state machines run it
         if (offsets[index] < 0)
             offsets[index] = (int)pio_add_program(pio, &ws2812_program);
 
-        ws2812_program_init(pio, CHANNEL_SM[i], (uint)offsets[index], _config.pins[i], 800000, false);
+        ws2812_program_init(pio, sm, (uint)offsets[index], _config.pins[i], BIT_RATE, false);
+
+        int dma = dma_claim_unused_channel(true);
+        dma_channel_config config = dma_channel_get_default_config((uint)dma);
+        channel_config_set_transfer_data_size(&config, DMA_SIZE_32);
+        channel_config_set_read_increment(&config, true);
+        channel_config_set_write_increment(&config, false);
+        channel_config_set_dreq(&config, pio_get_dreq(pio, sm, true));
+        dma_channel_configure((uint)dma, &config, &pio->txf[sm], NULL, count, false);
+
+        _dma[i] = dma;
+        _dma_mask |= 1u << dma;
+        if (count > _longest)
+            _longest = count;
     }
 }
 
-static void output_channel(int channel)
+static void convert(uint32_t *frame, const uint8_t *colors, uint16_t count)
 {
-    PIO pio = CHANNEL_PIO[channel];
-    uint sm = CHANNEL_SM[channel];
-    const uint8_t *colors = _output[channel];
-    int count = _config.led_counts[channel];
-
-    for (int i = 0; i < count; i++)
+    for (uint16_t i = 0; i < count; i++)
     {
         const uint8_t *color = colors + (i * 3);
-        uint32_t grb = ((uint32_t)color[1] << 24) | ((uint32_t)color[0] << 16) | ((uint32_t)color[2] << 8);
-        pio_sm_put_blocking(pio, sm, grb);
+        frame[i] = ((uint32_t)color[1] << 24) | ((uint32_t)color[0] << 16) | ((uint32_t)color[2] << 8);
     }
 }
 
-static void wait_for_latch(void)
+// the frame before is out and the strips took it
+static void wait_for_frame(void)
 {
     for (int i = 0; i < CHANNELS; i++)
         if (_config.led_counts[i] > 0)
-            while (!pio_sm_is_tx_fifo_empty(CHANNEL_PIO[i], CHANNEL_SM[i]))
-                tight_loop_contents();
+            dma_channel_wait_for_finish_blocking((uint)_dma[i]);
 
-    // the last color is still shifted out when the FIFO is empty
-    sleep_us(LATCH_US);
+    busy_wait_until(_latched_at);
 }
 
-// puts out a frame whenever core 0 hands one over and tells it when it's done
-static void loop_core1(void)
+// all channels start at once, so they change together
+static void put_out(bool blank)
 {
-    multicore_fifo_push_blocking(0);
-    while (true)
+    int back = 1 - _front;
+    for (int i = 0; i < CHANNELS; i++)
     {
-        multicore_fifo_pop_blocking();
+        uint16_t count = _config.led_counts[i];
+        if (count == 0) continue;
 
-        for (int i = 0; i < CHANNELS; i++)
-            if (_config.led_counts[i] > 0)
-                output_channel(i);
-
-        wait_for_latch();
-        multicore_fifo_push_blocking(0);
+        if (blank)
+            memset(_frames[back][i], 0, (size_t)count * sizeof(uint32_t));
+        else
+            convert(_frames[back][i], _leds[i], count);
     }
+
+    wait_for_frame();
+    watchdog_update();
+
+    for (int i = 0; i < CHANNELS; i++)
+    {
+        if (_config.led_counts[i] == 0) continue;
+
+        dma_channel_set_read_addr((uint)_dma[i], _frames[back][i], false);
+        dma_channel_set_trans_count((uint)_dma[i], _config.led_counts[i], false);
+    }
+
+    dma_start_channel_mask(_dma_mask);
+    _latched_at = make_timeout_time_us(((uint64_t)(_longest + 1) * LED_TIME_US) + LATCH_US);
+    _front = back;
 }
 
 //#### BOARD ####
 
+// answered as soon as the frame started, the next one can arrive while it's put out
 static uint8_t show(void *context)
 {
     (void)context;
 
-    // the frame before is still put out
-    multicore_fifo_pop_blocking();
-    watchdog_update();
-
-    for (int i = 0; i < CHANNELS; i++)
-        memcpy(_output[i], _leds[i], (size_t)_config.led_counts[i] * 3);
-
-    multicore_fifo_push_blocking(0);
+    put_out(false);
     return RGBNET_STATUS_OK;
 }
 
@@ -268,12 +297,25 @@ void tud_umount_cb(void)
     _bulk_position = 0;
 
     memset(_leds, 0, sizeof(_leds));
-    show(NULL);
+    put_out(false);
+}
+
+// the strips are off while the PC sleeps
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    put_out(true);
+}
+
+// and show the colors again when it wakes up
+void tud_resume_cb(void)
+{
+    put_out(false);
 }
 
 //#### CONFIGURATION ####
 
-// nothing may run from flash meanwhile: core 1 is stopped or not started, and the interrupts are off
+// nothing may run from flash meanwhile, so the interrupts are off. Core 1 isn't used and DMA only reads RAM.
 static void write_configuration(const configuration *config)
 {
     uint8_t page[FLASH_PAGE_SIZE];
@@ -308,8 +350,6 @@ static void save_and_restart(void)
         send_answers();
     }
 
-    // core 1 runs from flash, it's stopped for good since the Pico restarts anyway
-    multicore_reset_core1();
     write_configuration(&_pending);
 
     watchdog_reboot(0, 0, 0);
@@ -346,7 +386,6 @@ static void loop(void)
 
 static void setup(void)
 {
-    // core 1 doesn't run yet, so the flash can be read
     uint32_t interrupts = save_and_disable_interrupts();
     flash_get_unique_id(_id);
     restore_interrupts(interrupts);
@@ -358,8 +397,6 @@ static void setup(void)
 
     init_channels();
     init_boards();
-
-    multicore_launch_core1(loop_core1);
 
     tusb_init();
 }

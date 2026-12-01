@@ -33,7 +33,7 @@ tusb_desc_device_t const desc_device =
     {
         .bLength = sizeof(tusb_desc_device_t),
         .bDescriptorType = TUSB_DESC_DEVICE,
-        .bcdUSB = 0x0200,
+        .bcdUSB = 0x0210, // 2.1, so Windows asks for the BOS
         .bDeviceClass = 0x00,
         .bDeviceSubClass = 0x00,
         .bDeviceProtocol = 0x00,
@@ -41,7 +41,7 @@ tusb_desc_device_t const desc_device =
 
         .idVendor = 0x1209,
         .idProduct = 0x2812,
-        .bcdDevice = 0x0100,
+        .bcdDevice = 0x0200, // the firmware version, Windows reads the descriptors again when it changes
 
         .iManufacturer = 0x01,
         .iProduct = 0x02,
@@ -77,17 +77,11 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t itf)
 enum
 {
     ITF_NUM_HID,
-#if CFG_TUD_VENDOR > 0
     ITF_NUM_DATA,
-#endif
     ITF_NUM_TOTAL
 };
 
-#if CFG_TUD_VENDOR > 0
 #define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + TUD_VENDOR_DESC_LEN)
-#else
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
-#endif
 
 #define EPNUM_HID 0x01
 #define USBD_DATA_EP_OUT 0x02
@@ -98,9 +92,7 @@ uint8_t const desc_configuration[] =
         // Config number, interface count, string index, total length, attribute, power in mA
         TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0, 250),
         TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE, sizeof(desc_hid_report), EPNUM_HID, 0x80 | EPNUM_HID, CFG_TUD_HID_EP_BUFSIZE, 1),
-#if CFG_TUD_VENDOR > 0
         TUD_VENDOR_DESCRIPTOR(ITF_NUM_DATA, 1, USBD_DATA_EP_OUT, USBD_DATA_EP_IN, 64),
-#endif
 };
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR
@@ -110,6 +102,73 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void)index; // for multiple configurations
     return desc_configuration;
+}
+
+//--------------------------------------------------------------------+
+// BOS Descriptor
+//--------------------------------------------------------------------+
+
+// Windows binds WinUSB to the bulk interface by itself with the Microsoft OS 2.0 descriptors, so it needs no driver from the user.
+// The GUID is the one of the device interface, libusb finds the Pico through it.
+
+#define VENDOR_REQUEST_MICROSOFT 0x01
+
+#define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define MS_OS_20_DESC_LEN 0xB2
+
+uint8_t const desc_bos[] =
+    {
+        // total length, number of device caps
+        TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 1),
+
+        // Microsoft OS 2.0 descriptor
+        TUD_BOS_MS_OS_20_DESCRIPTOR(MS_OS_20_DESC_LEN, VENDOR_REQUEST_MICROSOFT)};
+
+uint8_t const *tud_descriptor_bos_cb(void)
+{
+    return desc_bos;
+}
+
+uint8_t const desc_ms_os_20[] =
+    {
+        // Set header: length, type, windows version, total length
+        U16_TO_U8S_LE(0x000A), U16_TO_U8S_LE(MS_OS_20_SET_HEADER_DESCRIPTOR), U32_TO_U8S_LE(0x06030000), U16_TO_U8S_LE(MS_OS_20_DESC_LEN),
+
+        // Configuration subset header: length, type, configuration index, reserved, configuration total length
+        U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_CONFIGURATION), 0, 0, U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A),
+
+        // Function subset header: length, type, first interface, reserved, subset length
+        U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_FUNCTION), ITF_NUM_DATA, 0, U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x08),
+
+        // Compatible ID descriptor: length, type, compatible ID, sub compatible ID
+        U16_TO_U8S_LE(0x0014), U16_TO_U8S_LE(MS_OS_20_FEATURE_COMPATBLE_ID), 'W', 'I', 'N', 'U', 'S', 'B', 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+
+        // Registry property descriptor: length, type, data type (REG_MULTI_SZ), name length, "DeviceInterfaceGUIDs" in UTF-16
+        U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x08 - 0x08 - 0x14), U16_TO_U8S_LE(MS_OS_20_FEATURE_REG_PROPERTY),
+        U16_TO_U8S_LE(0x0007), U16_TO_U8S_LE(0x002A),
+        'D', 0x00, 'e', 0x00, 'v', 0x00, 'i', 0x00, 'c', 0x00, 'e', 0x00, 'I', 0x00, 'n', 0x00, 't', 0x00, 'e', 0x00,
+        'r', 0x00, 'f', 0x00, 'a', 0x00, 'c', 0x00, 'e', 0x00, 'G', 0x00, 'U', 0x00, 'I', 0x00, 'D', 0x00, 's', 0x00, 0x00, 0x00,
+
+        // data length, "{7FBE7F8A-AF67-4DD0-94A0-BB1904684B2C}" in UTF-16, ending with two zeros as a multi string
+        U16_TO_U8S_LE(0x0050),
+        '{', 0x00, '7', 0x00, 'F', 0x00, 'B', 0x00, 'E', 0x00, '7', 0x00, 'F', 0x00, '8', 0x00, 'A', 0x00, '-', 0x00,
+        'A', 0x00, 'F', 0x00, '6', 0x00, '7', 0x00, '-', 0x00, '4', 0x00, 'D', 0x00, 'D', 0x00, '0', 0x00, '-', 0x00,
+        '9', 0x00, '4', 0x00, 'A', 0x00, '0', 0x00, '-', 0x00, 'B', 0x00, 'B', 0x00, '1', 0x00, '9', 0x00, '0', 0x00,
+        '4', 0x00, '6', 0x00, '8', 0x00, '4', 0x00, 'B', 0x00, '2', 0x00, 'C', 0x00, '}', 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+TU_VERIFY_STATIC(sizeof(desc_ms_os_20) == MS_OS_20_DESC_LEN, "Incorrect size");
+
+// Windows asks for the Microsoft OS 2.0 descriptors with the vendor code of the BOS
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
+{
+    if (stage != CONTROL_STAGE_SETUP) return true;
+
+    if ((request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR) && (request->bRequest == VENDOR_REQUEST_MICROSOFT) && (request->wIndex == 7))
+        return tud_control_xfer(rhport, request, (void *)(uintptr_t)desc_ms_os_20, MS_OS_20_DESC_LEN);
+
+    return false;
 }
 
 //--------------------------------------------------------------------+
