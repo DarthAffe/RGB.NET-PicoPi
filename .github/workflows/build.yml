@@ -11,7 +11,8 @@ env:
   RGBNET_REF: v4
 
 jobs:
-  # the protocol files are a copy of the ones next to the Arduino sketch in RGB.NET, they have to stay the same
+  # the protocol files are a copy of the ones next to the Arduino sketch in RGB.NET, they have to stay the same.
+  # The protocol of the configuration page is checked against the bytes the tests of RGB.NET check.
   protocol:
     runs-on: ubuntu-latest
 
@@ -23,12 +24,18 @@ jobs:
         repository: DarthAffe/RGB.NET
         ref: ${{ env.RGBNET_REF }}
         path: RGB.NET
-        sparse-checkout: RGB.NET.Devices.WS281X/Sketches/RGB.NET_Arduino
+        sparse-checkout: |
+          RGB.NET.Devices.WS281X/Sketches/RGB.NET_Arduino
+          Tests/Firmware
     - name: Compare
       run: |
         for file in rgbnet_protocol.h rgbnet_protocol.c; do
           diff -u "RGB.NET/RGB.NET.Devices.WS281X/Sketches/RGB.NET_Arduino/$file" "Firmware/$file"
         done
+    - name: Test the configuration page
+      env:
+        RGBNET_VECTORS: RGB.NET/Tests/Firmware/rgbnet_vectors.h
+      run: node --test Tests/Web
 
   # the parts of the firmware that don't need the pico-sdk, built for the host under AddressSanitizer and UndefinedBehaviorSanitizer
   tests:

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>RGB.NET PicoPi</title>
+    <meta name="description" content="Configure the channels of a Raspberry Pi Pico running the RGB.NET firmware.">
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="app.js"></script>
+</head>
+<body>
+    <main>
+        <header>
+            <h1>RGB.NET PicoPi</h1>
+            <p>Configure the LED count and pin of every channel of a Raspberry Pi Pico running the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi">RGB.NET firmware</a>. The Pico stores the configuration and restarts with it, RGB.NET finds it again with the new channels.</p>
+        </header>
+
+        <section id="unsupported" class="notice error" hidden>
+            This browser can't talk to USB devices. Open this page in a browser with WebHID: Chrome, Edge or Opera on a desktop computer.
+        </section>
+
+        <section class="toolbar">
+            <button id="connect" type="button">Connect a Pico</button>
+            <p id="status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section id="outdated" class="notice warning" hidden>
+            This Pico runs firmware v1. Flash firmware v2 from the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi/releases">releases</a>, its configuration is taken over. Then connect it again.
+        </section>
+
+        <section id="device" hidden>
+            <dl class="facts">
+                <div><dt>Firmware</dt><dd id="firmware"></dd></div>
+                <div><dt>Id</dt><dd id="id"></dd></div>
+                <div><dt>LEDs per channel</dt><dd id="max-leds"></dd></div>
+            </dl>
+
+            <form id="channels">
+                <table>
+                    <thead>
+                        <tr>
+                            <th scope="col">Channel</th>
+                            <th scope="col">LEDs</th>
+                            <th scope="col">GPIO</th>
+                        </tr>
+                    </thead>
+                    <tbody id="channel-rows"></tbody>
+                </table>
+                <p class="hint">Set a channel to 0 LEDs to disable it. Every channel needs its own GPIO, also the disabled ones.</p>
+
+                <div class="actions">
+                    <button id="save" type="submit" disabled>Save and restart</button>
+                    <button id="revert" type="button" class="secondary" disabled>Undo changes</button>
+                </div>
+            </form>
+        </section>
+
+        <footer>
+            <p>On Linux the Pico needs the udev rule from the <a href="https://github.com/DarthAffe/RGB.NET-PicoPi#how-to-use">readme</a>, for this page as for RGB.NET. RGB.NET can keep running while the Pico is configured.</p>
+        </footer>
+    </main>
+</body>
+</html>
